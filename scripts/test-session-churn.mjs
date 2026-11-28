@@ -168,8 +168,10 @@ console.log(`  Final RSS:         ${formatMB(finalMemory.rss)} (diff: ${formatMB
 
 assert.equal(sm.count(), 0, "All sessions should be pruned at end of test");
 assert.ok(peakSessions <= MAX_SESSIONS, `Peak sessions exceeded bound`);
-// Heap growth after 100 cycles and cleanup should be strictly bounded (< 35 MB)
+// Heap growth after cycles and cleanup should be strictly bounded (< 35 MB)
 assert.ok(heapDiff < 35 * 1024 * 1024, `Heap growth too large: ${formatMB(heapDiff)}`);
+// RSS growth after cycles should also be bounded (< 512 MB)
+assert.ok(rssDiff < 512 * 1024 * 1024, `RSS growth too large: ${formatMB(rssDiff)}`);
 
 await server.close();
 await sm.close();

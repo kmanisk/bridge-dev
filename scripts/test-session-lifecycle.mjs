@@ -221,8 +221,9 @@ await test("in-flight request protection prevents eviction and pruning", async (
     assert.equal(pruned, 0);
     assert.equal(sm.count(), 1);
 
-    // Reset inFlightCount
+    // Reset inFlightCount and ensure session age is > 0
     s1.inFlightCount = 0;
+    s1.lastAccessedAt = Date.now() - 1000;
 
     // Now prune should clean it up
     const pruned2 = sm.prune(0);

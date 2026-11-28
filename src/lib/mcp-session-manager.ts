@@ -250,8 +250,10 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
 
   const sessions: Record<string, McpSession> = {};
   const pendingRecoveries: Record<string, McpSession> = {};
+  const activeRecoveries = new Map<string, Promise<boolean>>();
   const deleteGraceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
   let initializingCount = 0;
+  let isClosing = false;
   let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   function touch(sessionId: string): void {
@@ -336,6 +338,9 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
   }
 
   async function buildSession(preferredSessionId?: string): Promise<McpSession> {
+    if (isClosing) {
+      throw new SessionCapacityError("MCP_GATEWAY_CLOSING: server is shutting down");
+    }
     const activeKeys = Object.keys(sessions);
     const pendingCount = Object.keys(pendingRecoveries).length;
     let totalOccupied = activeKeys.length + pendingCount + initializingCount;
@@ -406,6 +411,13 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         enableJsonResponse: true,
         onsessioninitialized: (sid) => {
           policySession.transportSessionId = sid;
+          if (isClosing) {
+            disposeSession(
+              { transport: transport!, server: mcpServer!, policy: policySession, lastAccessedAt: Date.now(), createdAt: Date.now(), inFlightCount: 0 },
+              "gateway shutdown"
+            );
+            return;
+          }
           const existing = sessions[sid];
           sessions[sid] = {
             transport: transport!,
@@ -525,7 +537,7 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
     get(sessionId: string) {
       const session = sessions[sessionId];
       if (session) {
-        if (session.inFlightCount === 0 && Date.now() - session.lastAccessedAt > SESSION_TTL_MS) {
+        if (session.inFlightCount === 0 && Date.now() - session.lastAccessedAt > sessionTtlMs) {
           removeSession(sessionId, "TTL expired");
           return undefined;
         }
@@ -658,58 +670,75 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         return false;
       }
 
-      console.log(`[MCP] Attempting session recovery for stale ID: ${staleSessionId}`);
-
-      const protocolVersion = negotiateProtocolVersion(
-        req.headers["mcp-protocol-version"] as string | undefined
-      );
-      const mcpPath = req.path || "/mcp";
-
-      let pending: McpSession;
-      try {
-        pending = await buildSession(staleSessionId);
-      } catch (err) {
-        console.warn(`[MCP] Session recovery skipped for ${staleSessionId}:`, err);
-        return false;
+      const active = activeRecoveries.get(staleSessionId);
+      if (active) {
+        return active;
       }
-      pendingRecoveries[staleSessionId] = pending;
 
-      try {
-        const warmed = await warmUpRecoveredSession(staleSessionId, mcpPath, protocolVersion);
-        if (!warmed) {
-          clearPendingRecovery(staleSessionId, "recovery warm-up failed");
-          removeSession(staleSessionId, "recovery failed");
-          return false;
-        }
+      const recoveryPromise = (async () => {
+        console.log(`[MCP] Attempting session recovery for stale ID: ${staleSessionId}`);
 
-        const recovered = sessions[staleSessionId];
-        if (!recovered) {
-          clearPendingRecovery(staleSessionId, "recovery missing session");
-          return false;
-        }
+        const protocolVersion = negotiateProtocolVersion(
+          req.headers["mcp-protocol-version"] as string | undefined
+        );
+        const mcpPath = req.path || "/mcp";
 
-        touch(staleSessionId);
-        console.log(`[MCP] Session recovered: ${staleSessionId}`);
-
-        const patchedReq = withSessionIdHeader(req, staleSessionId, protocolVersion);
-        await enqueueSessionOp(staleSessionId, async () => {
-          recovered.inFlightCount++;
-          try {
-            if (body && typeof body === "object" && "method" in body && body.method === "tools/list") {
-              await recovered.toolsReady;
-            }
-            await recovered.transport.handleRequest(patchedReq, res, body);
-          } finally {
-            recovered.inFlightCount = Math.max(0, recovered.inFlightCount - 1);
-            touch(staleSessionId);
+        let pending: McpSession;
+        try {
+          pending = await buildSession(staleSessionId);
+        } catch (err) {
+          if (err instanceof SessionCapacityError || (err instanceof Error && err.message.includes("MCP_SESSION_LIMIT"))) {
+            throw err;
           }
-        });
-        return true;
-      } catch (err) {
-        clearPendingRecovery(staleSessionId, "recovery exception");
-        removeSession(staleSessionId, "recovery exception");
-        console.warn(`[MCP] Session recovery exception for ${staleSessionId}:`, err);
-        return false;
+          console.warn(`[MCP] Session recovery skipped for ${staleSessionId}:`, err);
+          return false;
+        }
+        pendingRecoveries[staleSessionId] = pending;
+
+        try {
+          const warmed = await warmUpRecoveredSession(staleSessionId, mcpPath, protocolVersion);
+          if (!warmed) {
+            clearPendingRecovery(staleSessionId, "recovery warm-up failed");
+            removeSession(staleSessionId, "recovery failed");
+            return false;
+          }
+
+          const recovered = sessions[staleSessionId];
+          if (!recovered) {
+            clearPendingRecovery(staleSessionId, "recovery missing session");
+            return false;
+          }
+
+          touch(staleSessionId);
+          console.log(`[MCP] Session recovered: ${staleSessionId}`);
+
+          const patchedReq = withSessionIdHeader(req, staleSessionId, protocolVersion);
+          await enqueueSessionOp(staleSessionId, async () => {
+            recovered.inFlightCount++;
+            try {
+              if (body && typeof body === "object" && "method" in body && body.method === "tools/list") {
+                await recovered.toolsReady;
+              }
+              await recovered.transport.handleRequest(patchedReq, res, body);
+            } finally {
+              recovered.inFlightCount = Math.max(0, recovered.inFlightCount - 1);
+              touch(staleSessionId);
+            }
+          });
+          return true;
+        } catch (err) {
+          clearPendingRecovery(staleSessionId, "recovery exception");
+          removeSession(staleSessionId, "recovery exception");
+          console.warn(`[MCP] Session recovery exception for ${staleSessionId}:`, err);
+          return false;
+        }
+      })();
+
+      activeRecoveries.set(staleSessionId, recoveryPromise);
+      try {
+        return await recoveryPromise;
+      } finally {
+        activeRecoveries.delete(staleSessionId);
       }
     },
 
@@ -733,6 +762,7 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
     },
 
     async close() {
+      isClosing = true;
       this.stopCleanup();
       for (const sid of Object.keys(pendingRecoveries)) {
         clearPendingRecovery(sid, "gateway shutdown");

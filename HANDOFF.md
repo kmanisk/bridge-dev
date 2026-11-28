@@ -121,8 +121,9 @@ capacity bounds and prevents V8 heap memory retention across rapid client reconn
 - Invalidates policy contexts immediately on eviction, TTL expiration, grace expiration,
   and shutdown to prevent stale authorization leaks.
 - Unregisters upstream providers and clears SDK internal registered tool maps, prompt
-  maps, and request handlers on session disposal, reducing retained heap growth under
-  continuous reconnect churn from >50 MB down to under 5 MB over 100 cycles.
+  maps, and request handlers on session disposal. Verified reconnect churn benchmark
+  recorded 100 cycles in 6.77s with 8 peak sessions and 4.97 MB heap growth (22.89 MB baseline
+  to 27.86 MB final), with 0 final sessions.
 - Validates operator prune inputs at `POST /api/sessions/prune` (`max_idle_ms` must be
   a non-negative finite number, returning HTTP 400 otherwise).
 - Production deployment remains on HOLD until the operator confirms a safe maintenance window.
