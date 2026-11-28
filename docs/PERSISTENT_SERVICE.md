@@ -277,7 +277,14 @@ before use and is not the verified workstation configuration.
 
 The app bounds HTTP JSON to 2 MiB, gateway/admin concurrent connections to 64/32,
 request/header deadlines to 30/15 seconds, live provider connections to 16,
-background jobs to 32 active/256 retained records, activity history to at most
+active MCP sessions to 16 (`MCP_MAX_SESSIONS`), session idle TTL to 30 minutes
+(`MCP_SESSION_TTL_MS`), periodic session cleanup to 1 minute (`MCP_SESSION_CLEANUP_MS`),
+and idle pool eviction age to 15 seconds (`MCP_SESSION_EVICT_IDLE_MS`). When the
+session pool reaches capacity, the oldest idle session is evicted. On session removal,
+sessions unregister from upstream providers, clear proxied tools, and close their
+underlying server and transport instances to release closures and prevent V8 memory
+retention. An authenticated operator prune route is available at `POST /api/sessions/prune`.
+Background jobs are bounded to 32 active/256 retained records, activity history to at most
 2,000 entries and queued audit writes to 1,024. Shutdown stops providers and owned
 process groups, closes sessions/listeners and drains fsynced audit writes. Audit
 verification streams in bounded chunks without rewriting or rotating the ledger.

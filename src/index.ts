@@ -351,6 +351,7 @@ const adminServer = startAdminServer({
   pid: process.pid,
   manager: upstreamManager,
   sessionCount: () => sessionManager.count(),
+  pruneSessions: (maxIdleMs?: number) => sessionManager.prune(maxIdleMs),
   instructionSummary: () => summarizeInstructionContext(instructionContext),
   instructionsPreview: () => instructionContext.instructionsText,
   shutdown:()=>shutdown(),

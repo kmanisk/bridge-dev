@@ -10,20 +10,29 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpServer } from "../server-factory.js";
 import { getPolicyGate, newPolicySession, type PolicySession } from "./policy-gateway.js";
 import { getUpstreamManager } from "./mcp-upstream-manager.js";
-import { refreshProxiedTools } from "./mcp-tool-proxy.js";
+import { refreshProxiedTools, clearProxiedTools } from "./mcp-tool-proxy.js";
 
 
 
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const SESSION_TTL_MS = parseInt(process.env.MCP_SESSION_TTL_MS || "86400000", 10); // 24h
-const SESSION_CLEANUP_INTERVAL_MS = parseInt(
-  process.env.MCP_SESSION_CLEANUP_MS || "300000",
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes idle TTL
+const SESSION_TTL_MS = parseInt(
+  process.env.MCP_SESSION_TTL_MS || String(DEFAULT_SESSION_TTL_MS),
   10
-); // 5m
+);
+const SESSION_CLEANUP_INTERVAL_MS = parseInt(
+  process.env.MCP_SESSION_CLEANUP_MS || "60000",
+  10
+); // 1 minute
 const SESSION_DELETE_GRACE_MS = parseInt(
   process.env.MCP_SESSION_DELETE_GRACE_MS || "45000",
   10
 ); // keep session after DELETE so in-flight tool calls can finish
+const MAX_SESSIONS = parseInt(process.env.MCP_MAX_SESSIONS || "16", 10);
+const SESSION_EVICT_IDLE_MS = parseInt(
+  process.env.MCP_SESSION_EVICT_IDLE_MS || "15000",
+  10
+);
 
 const lastTransportErrors: Record<string, string> = {};
 const sessionOpChains = new Map<string, Promise<void>>();
@@ -90,6 +99,7 @@ export interface SessionManager {
   get(sessionId: string): McpSession | undefined;
   touch(sessionId: string): void;
   count(): number;
+  prune(maxIdleMs?: number): number;
   createNew(req: Request, res: Response, body: unknown): Promise<void>;
   handleExisting(session: McpSession, req: Request, res: Response, body?: unknown): Promise<void>;
   tryRecoverStale(
@@ -198,7 +208,12 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
     cancelDeleteGrace(sessionId);
     const session = sessions[sessionId];
     if (!session) return;
+    try {
+      clearProxiedTools(session.server);
+    } catch {}
     getUpstreamManager().unregisterMcpServer(session.server);
+    void session.transport.close().catch(() => undefined);
+    void session.server.close().catch(() => undefined);
     delete sessions[sessionId];
     delete lastTransportErrors[sessionId];
     sessionOpChains.delete(sessionId);
@@ -210,7 +225,25 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
   }
 
   async function buildSession(preferredSessionId?: string): Promise<McpSession> {
-    if(Object.keys(sessions).length+Object.keys(pendingRecoveries).length>=128)throw new Error("MCP_SESSION_LIMIT: close an existing connection before initializing another");
+    const activeKeys = Object.keys(sessions);
+    if (activeKeys.length >= MAX_SESSIONS) {
+      let oldestSid: string | null = null;
+      let oldestAccess = Infinity;
+      const now = Date.now();
+      for (const sid of activeKeys) {
+        const s = sessions[sid];
+        if (s && s.lastAccessedAt < oldestAccess) {
+          oldestAccess = s.lastAccessedAt;
+          oldestSid = sid;
+        }
+      }
+      if (oldestSid && (now - oldestAccess >= SESSION_EVICT_IDLE_MS || activeKeys.length >= MAX_SESSIONS * 2)) {
+        removeSession(oldestSid, "evicted (session pool limit)");
+      }
+    }
+    if (Object.keys(sessions).length + Object.keys(pendingRecoveries).length >= 128) {
+      throw new Error("MCP_SESSION_LIMIT: close an existing connection before initializing another");
+    }
     // SessionStart hooks may spawn arbitrary executables before context gate.
     // They are suppressed in policy-gateway mode; explicit Ponytail hooks
     // remain available through a classified, approved MCP tool call.
@@ -340,7 +373,6 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
       if (session && Date.now() - session.lastAccessedAt > SESSION_TTL_MS) {
         void getPolicyGate().invalidateContext(session.policy,"expired",true).catch(error=>console.error("Session expiry audit failed",error));
         removeSession(sessionId,"TTL expired");
-        void session.server.close().catch(()=>undefined);
         return undefined;
       }
       return session;
@@ -350,6 +382,19 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
 
     count() {
       return Object.keys(sessions).length;
+    },
+
+    prune(maxIdleMs = 60_000): number {
+      const now = Date.now();
+      let pruned = 0;
+      for (const [sid, session] of Object.entries(sessions)) {
+        if (now - session.lastAccessedAt > maxIdleMs) {
+          void getPolicyGate().invalidateContext(session.policy, "pruned", true).catch(() => undefined);
+          removeSession(sid, "manual prune");
+          pruned++;
+        }
+      }
+      return pruned;
     },
 
     sendSessionNotFound(res: Response, requestId: string | number | null = null) {
@@ -473,7 +518,6 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         for (const [sid, session] of Object.entries(sessions)) {
           if (now - session.lastAccessedAt > SESSION_TTL_MS) {
             void getPolicyGate().invalidateContext(session.policy,"expired",true).catch(error=>console.error("Session expiry audit failed",error));
-            void session.transport.close().catch(() => undefined);
             removeSession(sid, "TTL expired");
           }
         }
@@ -489,9 +533,7 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         const session = sessions[sid];
         cancelDeleteGrace(sid);
         if(!session.policy.revoked)await getPolicyGate().invalidateContext(session.policy,"gateway_shutdown",true).catch(error=>console.error("Session shutdown audit failed",error));
-        getUpstreamManager().unregisterMcpServer(session.server);
-        await session.server.close().catch(() => undefined);
-        delete sessions[sid];
+        removeSession(sid, "gateway shutdown");
       }
     },
     stopCleanup() {

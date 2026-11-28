@@ -49,6 +49,7 @@ export function createAdminRouter(manager: McpUpstreamManager, options: {
   mcpPort: number;
   pid: number;
   sessionCount: () => number;
+  pruneSessions?: (maxIdleMs?: number) => number;
   instructionSummary?: () => Record<string, unknown>;
   instructionsPreview?: () => string;
 }): Router {
@@ -100,6 +101,12 @@ export function createAdminRouter(manager: McpUpstreamManager, options: {
   router.get("/api/access", (_req, res) => {
     res.setHeader("Cache-Control","no-store");
     res.json({mcp_token:process.env.MCP_TOKEN || ""});
+  });
+
+  router.post("/api/sessions/prune", (req: Request, res: Response) => {
+    const maxIdleMs = typeof req.body?.max_idle_ms === "number" ? req.body.max_idle_ms : undefined;
+    const pruned = options.pruneSessions?.(maxIdleMs) ?? 0;
+    res.json({ ok: true, pruned, active_sessions: options.sessionCount() });
   });
 
   router.get("/api/instructions/preview", (_req, res) => {
