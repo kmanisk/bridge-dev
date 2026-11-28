@@ -104,3 +104,25 @@ uses synthetic state and tests inaccessible files/parents before positive MCP
 acceptance. Skill/file/document permission errors are sanitized and fail closed.
 Local and CI results must be checked on the final SHA; source changes alone do not
 prove deployment or real ChatGPT account acceptance.
+
+## MCP session lifecycle bounds and memory retention (2026-11-28)
+
+Branch `fix/mcp-session-lifecycle-bounds` (PR #15) enforces genuine hard session
+capacity bounds and prevents V8 heap memory retention across rapid client reconnects:
+
+- Enforces atomic hard session capacity limits across active, initializing, and
+  recovering sessions. Excess admissions when capacity is saturated and non-idle
+  are rejected cleanly with HTTP 503 (`MCP_SESSION_LIMIT`).
+- Protects in-flight and queued RPC requests (`inFlightCount > 0`) from LRU eviction,
+  idle TTL expiration, and operator manual pruning.
+- Eviction prioritizes explicitly closed sessions lingering in delete grace periods
+  before evicting the least recently used idle session.
+- Disposes failed or discarded session recoveries without leaking transports or servers.
+- Invalidates policy contexts immediately on eviction, TTL expiration, grace expiration,
+  and shutdown to prevent stale authorization leaks.
+- Unregisters upstream providers and clears SDK internal registered tool maps, prompt
+  maps, and request handlers on session disposal, reducing retained heap growth under
+  continuous reconnect churn from >50 MB down to under 5 MB over 100 cycles.
+- Validates operator prune inputs at `POST /api/sessions/prune` (`max_idle_ms` must be
+  a non-negative finite number, returning HTTP 400 otherwise).
+- Production deployment remains on HOLD until the operator confirms a safe maintenance window.

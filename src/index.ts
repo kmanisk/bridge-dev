@@ -23,6 +23,7 @@ import {
   createSessionManager,
   extractRequestId,
   isInitializeRequest,
+  SessionCapacityError,
 } from "./lib/mcp-session-manager.js";
 import { initUpstreamManager } from "./lib/mcp-upstream-manager.js";
 import { startAdminServer } from "./admin/server.js";
@@ -269,6 +270,14 @@ async function handleMcpPost(req: express.Request, res: express.Response): Promi
   } catch (error) {
     console.log("[MCP] Error:", error);
     if (!res.headersSent) {
+      if (error instanceof SessionCapacityError || (error instanceof Error && error.message.includes("MCP_SESSION_LIMIT"))) {
+        sessionManager.sendServiceUnavailable(
+          res,
+          "MCP_SESSION_LIMIT: active session capacity reached, please retry later",
+          extractRequestId(req.body)
+        );
+        return;
+      }
       res.status(500).json({
         jsonrpc: "2.0",
         error: { code: -32603, message: "Internal server error" },

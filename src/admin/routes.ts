@@ -104,7 +104,18 @@ export function createAdminRouter(manager: McpUpstreamManager, options: {
   });
 
   router.post("/api/sessions/prune", (req: Request, res: Response) => {
-    const maxIdleMs = typeof req.body?.max_idle_ms === "number" ? req.body.max_idle_ms : undefined;
+    let maxIdleMs: number | undefined;
+    if (req.body && "max_idle_ms" in req.body) {
+      const val = req.body.max_idle_ms;
+      if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+        res.status(400).json({
+          ok: false,
+          error: "INVALID_ARGUMENT: max_idle_ms must be a non-negative finite number",
+        });
+        return;
+      }
+      maxIdleMs = val;
+    }
     const pruned = options.pruneSessions?.(maxIdleMs) ?? 0;
     res.json({ ok: true, pruned, active_sessions: options.sessionCount() });
   });
