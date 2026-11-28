@@ -19,6 +19,7 @@ export interface AdminServerOptions {
   pid: number;
   manager: McpUpstreamManager;
   sessionCount: () => number;
+  pruneSessions?: (maxIdleMs?: number) => number;
   instructionSummary?: () => Record<string, unknown>;
   instructionsPreview?: () => string;
   shutdown?:()=>Promise<void>;
@@ -84,6 +85,7 @@ export function startAdminServer(options: AdminServerOptions): Server {
     mcpPort: options.mcpPort,
     pid: options.pid,
     sessionCount: options.sessionCount,
+    pruneSessions: options.pruneSessions,
     instructionSummary: options.instructionSummary,
     instructionsPreview: options.instructionsPreview,
   }));

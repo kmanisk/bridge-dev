@@ -10,20 +10,58 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpServer } from "../server-factory.js";
 import { getPolicyGate, newPolicySession, type PolicySession } from "./policy-gateway.js";
 import { getUpstreamManager } from "./mcp-upstream-manager.js";
-import { refreshProxiedTools } from "./mcp-tool-proxy.js";
+import { refreshProxiedTools, clearProxiedTools } from "./mcp-tool-proxy.js";
 
 
+
+function parseBoundedInt(val: string | undefined, defaultVal: number, min: number, max: number): number {
+  if (!val) return defaultVal;
+  const parsed = parseInt(val, 10);
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+    return defaultVal;
+  }
+  return parsed;
+}
 
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const SESSION_TTL_MS = parseInt(process.env.MCP_SESSION_TTL_MS || "86400000", 10); // 24h
-const SESSION_CLEANUP_INTERVAL_MS = parseInt(
-  process.env.MCP_SESSION_CLEANUP_MS || "300000",
-  10
-); // 5m
-const SESSION_DELETE_GRACE_MS = parseInt(
-  process.env.MCP_SESSION_DELETE_GRACE_MS || "45000",
-  10
-); // keep session after DELETE so in-flight tool calls can finish
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes idle TTL
+const SESSION_TTL_MS = parseBoundedInt(
+  process.env.MCP_SESSION_TTL_MS,
+  DEFAULT_SESSION_TTL_MS,
+  100,
+  86_400_000
+);
+const SESSION_CLEANUP_INTERVAL_MS = parseBoundedInt(
+  process.env.MCP_SESSION_CLEANUP_MS,
+  60_000,
+  100,
+  3_600_000
+);
+const SESSION_DELETE_GRACE_MS = parseBoundedInt(
+  process.env.MCP_SESSION_DELETE_GRACE_MS,
+  45_000,
+  10,
+  300_000
+);
+const MAX_SESSIONS = parseBoundedInt(
+  process.env.MCP_MAX_SESSIONS,
+  16,
+  1,
+  256
+);
+const SESSION_EVICT_IDLE_MS = parseBoundedInt(
+  process.env.MCP_SESSION_EVICT_IDLE_MS,
+  15_000,
+  0,
+  SESSION_TTL_MS
+);
+
+export class SessionCapacityError extends Error {
+  constructor(message = "MCP_SESSION_LIMIT: active session capacity reached, please retry later") {
+    super(message);
+    this.name = "SessionCapacityError";
+  }
+}
 
 const lastTransportErrors: Record<string, string> = {};
 const sessionOpChains = new Map<string, Promise<void>>();
@@ -75,7 +113,9 @@ export interface McpSession {
   policy: PolicySession;
   lastAccessedAt: number;
   createdAt: number;
-  toolsReady?:Promise<void>;
+  toolsReady?: Promise<void>;
+  inFlightCount: number;
+  closed?: boolean;
 }
 
 export interface SessionManagerConfig {
@@ -84,12 +124,18 @@ export interface SessionManagerConfig {
   workspaceRoots: string[];
   port: number;
   projectMemoryInstructions?: string;
+  maxSessions?: number;
+  sessionTtlMs?: number;
+  sessionCleanupIntervalMs?: number;
+  sessionDeleteGraceMs?: number;
+  sessionEvictIdleMs?: number;
 }
 
 export interface SessionManager {
   get(sessionId: string): McpSession | undefined;
   touch(sessionId: string): void;
   count(): number;
+  prune(maxIdleMs?: number): number;
   createNew(req: Request, res: Response, body: unknown): Promise<void>;
   handleExisting(session: McpSession, req: Request, res: Response, body?: unknown): Promise<void>;
   tryRecoverStale(
@@ -100,6 +146,7 @@ export interface SessionManager {
   ): Promise<boolean>;
   sendSessionNotFound(res: Response, requestId?: string | number | null): void;
   sendBadRequest(res: Response, message: string, requestId?: string | number | null): void;
+  sendServiceUnavailable(res: Response, message: string, requestId?: string | number | null): void;
   startCleanup(): void;
   stopCleanup(): void;
   close(): Promise<void>;
@@ -128,17 +175,25 @@ async function loopbackMcpPost(
   if (sessionId) headers["mcp-session-id"] = sessionId;
   if (protocolVersion) headers["mcp-protocol-version"] = protocolVersion;
 
-  const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
 
-  return {
-    ok: response.ok,
-    status: response.status,
-    sessionId: response.headers.get("mcp-session-id") ?? undefined,
-  };
+    return {
+      ok: response.ok,
+      status: response.status,
+      sessionId: response.headers.get("mcp-session-id") ?? undefined,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      sessionId: undefined,
+    };
+  }
 }
 
 export function consumeSessionTransportError(sessionId?: string): string | undefined {
@@ -162,16 +217,50 @@ async function enqueueSessionOp(sessionId: string, op: () => Promise<void>): Pro
 }
 
 export function createSessionManager(config: SessionManagerConfig): SessionManager {
+  const maxSessions = config.maxSessions ?? parseBoundedInt(
+    process.env.MCP_MAX_SESSIONS,
+    16,
+    1,
+    256
+  );
+  const sessionTtlMs = config.sessionTtlMs ?? parseBoundedInt(
+    process.env.MCP_SESSION_TTL_MS,
+    DEFAULT_SESSION_TTL_MS,
+    100,
+    86_400_000
+  );
+  const sessionCleanupIntervalMs = config.sessionCleanupIntervalMs ?? parseBoundedInt(
+    process.env.MCP_SESSION_CLEANUP_MS,
+    60_000,
+    100,
+    3_600_000
+  );
+  const sessionDeleteGraceMs = config.sessionDeleteGraceMs ?? parseBoundedInt(
+    process.env.MCP_SESSION_DELETE_GRACE_MS,
+    45_000,
+    10,
+    300_000
+  );
+  const sessionEvictIdleMs = config.sessionEvictIdleMs ?? parseBoundedInt(
+    process.env.MCP_SESSION_EVICT_IDLE_MS,
+    15_000,
+    0,
+    sessionTtlMs
+  );
+
   const sessions: Record<string, McpSession> = {};
   const pendingRecoveries: Record<string, McpSession> = {};
+  const activeRecoveries = new Map<string, Promise<boolean>>();
   const deleteGraceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+  let initializingCount = 0;
+  let isClosing = false;
   let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   function touch(sessionId: string): void {
     const session = sessions[sessionId];
-    if (session && !session.policy.revoked) {
+    if (session && !session.policy.revoked && !session.closed) {
       session.lastAccessedAt = Date.now();
-      session.policy.expiresAt = session.lastAccessedAt + SESSION_TTL_MS;
+      session.policy.expiresAt = session.lastAccessedAt + sessionTtlMs;
     }
   }
 
@@ -185,107 +274,217 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
   function scheduleDeleteGrace(sessionId: string): void {
     cancelDeleteGrace(sessionId);
     console.log(
-      `[MCP] Session DELETE — giữ ${SESSION_DELETE_GRACE_MS / 1000}s để tool call đang chạy: ${sessionId}`
+      `[MCP] Session DELETE — giữ ${sessionDeleteGraceMs / 1000}s để tool call đang chạy: ${sessionId}`
     );
     deleteGraceTimers[sessionId] = setTimeout(() => {
       delete deleteGraceTimers[sessionId];
+      const session = sessions[sessionId];
+      if (session && session.inFlightCount > 0) {
+        scheduleDeleteGrace(sessionId);
+        return;
+      }
       removeSession(sessionId, "client DELETE (grace expired)");
-    }, SESSION_DELETE_GRACE_MS);
+    }, sessionDeleteGraceMs);
     deleteGraceTimers[sessionId].unref?.();
+  }
+
+  function disposeSession(session: McpSession | undefined, reason: string): void {
+    if (!session || session.closed) return;
+    session.closed = true;
+    if (!session.policy.revoked) {
+      void getPolicyGate().invalidateContext(session.policy, reason, true).catch(() => undefined);
+    }
+    try {
+      clearProxiedTools(session.server);
+    } catch {}
+    getUpstreamManager().unregisterMcpServer(session.server);
+    try {
+      const s = session.server as any;
+      if (s._registeredTools) s._registeredTools = {};
+      if (s._registeredResources) s._registeredResources = {};
+      if (s._registeredPrompts) s._registeredPrompts = {};
+      if (s._registeredResourceTemplates) s._registeredResourceTemplates = {};
+      if (s.server?._requestHandlers) s.server._requestHandlers.clear?.();
+      if (s.server?._notificationHandlers) s.server._notificationHandlers.clear?.();
+      if (s.server?._responseHandlers) s.server._responseHandlers.clear?.();
+      if (s.server?._progressHandlers) s.server._progressHandlers.clear?.();
+      session.transport.onclose = undefined as any;
+      session.transport.onerror = undefined as any;
+    } catch {}
+    void session.transport.close().catch(() => undefined);
+    void session.server.close().catch(() => undefined);
   }
 
   function removeSession(sessionId: string, reason: string): void {
     cancelDeleteGrace(sessionId);
     const session = sessions[sessionId];
-    if (!session) return;
-    getUpstreamManager().unregisterMcpServer(session.server);
-    delete sessions[sessionId];
+    if (session) {
+      disposeSession(session, reason);
+      delete sessions[sessionId];
+    }
     delete lastTransportErrors[sessionId];
     sessionOpChains.delete(sessionId);
     console.log(`[MCP] Session removed (${reason}): ${sessionId}`);
   }
 
-  function clearPendingRecovery(sessionId: string): void {
-    delete pendingRecoveries[sessionId];
+  function clearPendingRecovery(sessionId: string, reason = "recovery discarded"): void {
+    const pending = pendingRecoveries[sessionId];
+    if (pending) {
+      delete pendingRecoveries[sessionId];
+      if (!sessions[sessionId]) {
+        disposeSession(pending, reason);
+      }
+    }
   }
 
   async function buildSession(preferredSessionId?: string): Promise<McpSession> {
-    if(Object.keys(sessions).length+Object.keys(pendingRecoveries).length>=128)throw new Error("MCP_SESSION_LIMIT: close an existing connection before initializing another");
-    // SessionStart hooks may spawn arbitrary executables before context gate.
-    // They are suppressed in policy-gateway mode; explicit Ponytail hooks
-    // remain available through a classified, approved MCP tool call.
+    if (isClosing) {
+      throw new SessionCapacityError("MCP_GATEWAY_CLOSING: server is shutting down");
+    }
+    const activeKeys = Object.keys(sessions);
+    const pendingCount = Object.keys(pendingRecoveries).length;
+    let totalOccupied = activeKeys.length + pendingCount + initializingCount;
+
+    if (totalOccupied >= maxSessions) {
+      let oldestSid: string | null = null;
+      let oldestAccess = Infinity;
+      const now = Date.now();
+
+      // Priority 1: session in deleteGraceTimers with no in-flight work
+      for (const sid of Object.keys(deleteGraceTimers)) {
+        const s = sessions[sid];
+        if (s && s.inFlightCount === 0 && !s.closed) {
+          oldestSid = sid;
+          break;
+        }
+      }
+
+      // Priority 2: least recently used session meeting idle threshold
+      if (!oldestSid) {
+        for (const sid of activeKeys) {
+          const s = sessions[sid];
+          if (s && s.inFlightCount === 0 && !s.closed && s.lastAccessedAt < oldestAccess) {
+            if (now - s.lastAccessedAt >= sessionEvictIdleMs) {
+              oldestAccess = s.lastAccessedAt;
+              oldestSid = sid;
+            }
+          }
+        }
+      }
+
+      if (oldestSid) {
+        removeSession(oldestSid, "evicted (session pool limit)");
+        totalOccupied--;
+      }
+    }
+
+    if (totalOccupied >= maxSessions) {
+      throw new SessionCapacityError(
+        `MCP_SESSION_LIMIT: active session capacity reached (${maxSessions}), please retry later`
+      );
+    }
+
+    initializingCount++;
     const hookInstructions = "Unattended SessionStart executable hooks are disabled by the policy gateway.";
     const policySession = newPolicySession();
-    policySession.expiresAt = Date.now() + SESSION_TTL_MS;
-    const mcpServer = createMcpServer(
-      config.workspaceRoot,
-      config.shellTimeout,
-      config.workspaceRoots,
-      true,
-      getUpstreamManager(),
-      [config.projectMemoryInstructions, hookInstructions].filter(Boolean).join("\n\n"),
-      policySession
-    );
-    let toolsReady:Promise<void>|undefined;
+    policySession.expiresAt = Date.now() + sessionTtlMs;
 
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: preferredSessionId
-        ? () => preferredSessionId
-        : () => randomUUID(),
-      enableJsonResponse: true,
-      onsessioninitialized: (sid) => {
-        policySession.transportSessionId = sid;
-        const existing = sessions[sid];
-        sessions[sid] = {
+    let mcpServer: McpServer | undefined;
+    let transport: StreamableHTTPServerTransport | undefined;
+    let toolsReady: Promise<void> | undefined;
+
+    try {
+      mcpServer = createMcpServer(
+        config.workspaceRoot,
+        config.shellTimeout,
+        config.workspaceRoots,
+        true,
+        getUpstreamManager(),
+        [config.projectMemoryInstructions, hookInstructions].filter(Boolean).join("\n\n"),
+        policySession
+      );
+
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: preferredSessionId
+          ? () => preferredSessionId
+          : () => randomUUID(),
+        enableJsonResponse: true,
+        onsessioninitialized: (sid) => {
+          policySession.transportSessionId = sid;
+          if (isClosing) {
+            disposeSession(
+              { transport: transport!, server: mcpServer!, policy: policySession, lastAccessedAt: Date.now(), createdAt: Date.now(), inFlightCount: 0 },
+              "gateway shutdown"
+            );
+            return;
+          }
+          const existing = sessions[sid];
+          sessions[sid] = {
+            transport: transport!,
+            server: mcpServer!,
+            policy: policySession,
+            lastAccessedAt: Date.now(),
+            createdAt: existing?.createdAt ?? Date.now(),
+            toolsReady,
+            inFlightCount: existing?.inFlightCount ?? 0,
+          };
+          delete pendingRecoveries[sid];
+          console.log(`[MCP] Session initialized: ${sid}`);
+        },
+        onsessionclosed: async (sid) => {
+          if (sid && sessions[sid]?.policy === policySession) {
+            await getPolicyGate().invalidateContext(policySession, "client_delete", true);
+            scheduleDeleteGrace(sid);
+          }
+        },
+      });
+
+      transport.onerror = (error) => {
+        const sid = transport?.sessionId;
+        const message = error.message || String(error);
+        if (sid) lastTransportErrors[sid] = message;
+      };
+
+      transport.onclose = () => {
+        const sid = transport?.sessionId;
+        if (!sid || !sessions[sid]) return;
+        console.log(`[MCP] Transport closed for ${sid} (session kept for recovery)`);
+      };
+
+      await mcpServer.connect(transport);
+
+      toolsReady = refreshProxiedTools(mcpServer, getUpstreamManager())
+        .then(() => mcpServer!.sendToolListChanged())
+        .catch((error) => console.warn("[MCP] Upstream tool refresh failed:", error));
+
+      const sid = transport.sessionId ?? preferredSessionId ?? randomUUID();
+      return (
+        sessions[sid] ?? {
           transport,
           server: mcpServer,
           policy: policySession,
           lastAccessedAt: Date.now(),
-          createdAt: existing?.createdAt ?? Date.now(),
+          createdAt: Date.now(),
           toolsReady,
-        };
-        clearPendingRecovery(sid);
-        console.log(`[MCP] Session initialized: ${sid}`);
-      },
-      onsessionclosed: async (sid) => {
-        if (sid && sessions[sid]?.policy === policySession) {
-          await getPolicyGate().invalidateContext(policySession,"client_delete",true);
-          scheduleDeleteGrace(sid);
+          inFlightCount: 0,
         }
-      },
-    });
-
-    transport.onerror = (error) => {
-      const sid = transport.sessionId;
-      const message = error.message || String(error);
-      if (sid) lastTransportErrors[sid] = message;
-    };
-
-    // Keep session alive across transient SSE disconnects; explicit DELETE cleans up.
-    transport.onclose = () => {
-      const sid = transport.sessionId;
-      if (!sid || !sessions[sid]) return;
-      console.log(`[MCP] Transport closed for ${sid} (session kept for recovery)`);
-    };
-
-    await mcpServer.connect(transport);
-    // Initialization and native calls remain immediate. The first tools/list waits
-    // for bounded optional discovery so caching clients receive a complete snapshot.
-    toolsReady = refreshProxiedTools(mcpServer, getUpstreamManager())
-      .then(() => mcpServer.sendToolListChanged())
-      .catch((error) => console.warn("[MCP] Upstream tool refresh failed:", error));
-
-    const sid = transport.sessionId ?? preferredSessionId ?? randomUUID();
-    return (
-      sessions[sid] ?? {
-        transport,
-        server: mcpServer,
-        policy: policySession,
-        lastAccessedAt: Date.now(),
-        createdAt: Date.now(),
-        toolsReady,
+      );
+    } catch (err) {
+      if (mcpServer) {
+        try { clearProxiedTools(mcpServer); } catch {}
+        getUpstreamManager().unregisterMcpServer(mcpServer);
+        void mcpServer.close().catch(() => undefined);
       }
-    );
+      if (transport) {
+        void transport.close().catch(() => undefined);
+      }
+      if (!policySession.revoked) {
+        void getPolicyGate().invalidateContext(policySession, "init_failed", true).catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      initializingCount = Math.max(0, initializingCount - 1);
+    }
   }
 
   async function warmUpRecoveredSession(
@@ -337,19 +536,33 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
   return {
     get(sessionId: string) {
       const session = sessions[sessionId];
-      if (session && Date.now() - session.lastAccessedAt > SESSION_TTL_MS) {
-        void getPolicyGate().invalidateContext(session.policy,"expired",true).catch(error=>console.error("Session expiry audit failed",error));
-        removeSession(sessionId,"TTL expired");
-        void session.server.close().catch(()=>undefined);
-        return undefined;
+      if (session) {
+        if (session.inFlightCount === 0 && Date.now() - session.lastAccessedAt > sessionTtlMs) {
+          removeSession(sessionId, "TTL expired");
+          return undefined;
+        }
+        return session;
       }
-      return session;
+      return undefined;
     },
 
     touch,
 
     count() {
       return Object.keys(sessions).length;
+    },
+
+    prune(maxIdleMs = 60_000): number {
+      const validMaxIdle = Number.isFinite(maxIdleMs) && maxIdleMs >= 0 ? maxIdleMs : 60_000;
+      const now = Date.now();
+      let pruned = 0;
+      for (const [sid, session] of Object.entries(sessions)) {
+        if (session.inFlightCount === 0 && now - session.lastAccessedAt > validMaxIdle) {
+          removeSession(sid, "manual prune");
+          pruned++;
+        }
+      }
+      return pruned;
     },
 
     sendSessionNotFound(res: Response, requestId: string | number | null = null) {
@@ -372,13 +585,22 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
       });
     },
 
+    sendServiceUnavailable(res: Response, message: string, requestId: string | number | null = null) {
+      res.locals.mcpError = message;
+      res.status(503).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message },
+        id: requestId,
+      });
+    },
+
     async createNew(req: Request, res: Response, body: unknown): Promise<void> {
       const headerSessionId = req.headers["mcp-session-id"] as string | undefined;
       let session: McpSession;
 
       if (headerSessionId && pendingRecoveries[headerSessionId]) {
         session = pendingRecoveries[headerSessionId];
-        clearPendingRecovery(headerSessionId);
+        delete pendingRecoveries[headerSessionId];
         console.log(`[MCP] Using pending recovery transport for ${headerSessionId}`);
       } else {
         session = await buildSession();
@@ -386,10 +608,17 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
 
       const sid = headerSessionId || session.transport.sessionId;
       const run = async () => {
-        if(body&&typeof body==="object"&&"method"in body&&body.method==="tools/list")await session.toolsReady;
-        await session.transport.handleRequest(req, res, body);
-        const activeSid = session.transport.sessionId;
-        if (activeSid) touch(activeSid);
+        session.inFlightCount++;
+        try {
+          if (body && typeof body === "object" && "method" in body && body.method === "tools/list") {
+            await session.toolsReady;
+          }
+          await session.transport.handleRequest(req, res, body);
+        } finally {
+          session.inFlightCount = Math.max(0, session.inFlightCount - 1);
+          const activeSid = session.transport.sessionId;
+          if (activeSid) touch(activeSid);
+        }
       };
 
       if (sid) {
@@ -409,8 +638,17 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         session.transport.sessionId || (req.headers["mcp-session-id"] as string | undefined);
       if (sid) touch(sid);
       const run = async () => {
-        if(body&&typeof body==="object"&&"method"in body&&body.method==="tools/list")await session.toolsReady;
-        await session.transport.handleRequest(req, res, body);
+        const isRpc = req.method !== "GET";
+        if (isRpc) session.inFlightCount++;
+        try {
+          if (body && typeof body === "object" && "method" in body && body.method === "tools/list") {
+            await session.toolsReady;
+          }
+          await session.transport.handleRequest(req, res, body);
+        } finally {
+          if (isRpc) session.inFlightCount = Math.max(0, session.inFlightCount - 1);
+          if (sid) touch(sid);
+        }
       };
       // GET mo SSE stream song lau: handleRequest chi resolve khi stream dong.
       // Neu day vao hang doi tuan tu, no giu khoa vinh vien va MOI POST sau do
@@ -432,38 +670,76 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
         return false;
       }
 
-      console.log(`[MCP] Attempting session recovery for stale ID: ${staleSessionId}`);
-
-      const protocolVersion = negotiateProtocolVersion(
-        req.headers["mcp-protocol-version"] as string | undefined
-      );
-      const mcpPath = req.path || "/mcp";
-
-      const pending = await buildSession(staleSessionId);
-      pendingRecoveries[staleSessionId] = pending;
-
-      const warmed = await warmUpRecoveredSession(staleSessionId, mcpPath, protocolVersion);
-      if (!warmed) {
-        clearPendingRecovery(staleSessionId);
-        removeSession(staleSessionId, "recovery failed");
-        return false;
+      const active = activeRecoveries.get(staleSessionId);
+      if (active) {
+        return active;
       }
 
-      const recovered = sessions[staleSessionId];
-      if (!recovered) {
-        clearPendingRecovery(staleSessionId);
-        return false;
+      const recoveryPromise = (async () => {
+        console.log(`[MCP] Attempting session recovery for stale ID: ${staleSessionId}`);
+
+        const protocolVersion = negotiateProtocolVersion(
+          req.headers["mcp-protocol-version"] as string | undefined
+        );
+        const mcpPath = req.path || "/mcp";
+
+        let pending: McpSession;
+        try {
+          pending = await buildSession(staleSessionId);
+        } catch (err) {
+          if (err instanceof SessionCapacityError || (err instanceof Error && err.message.includes("MCP_SESSION_LIMIT"))) {
+            throw err;
+          }
+          console.warn(`[MCP] Session recovery skipped for ${staleSessionId}:`, err);
+          return false;
+        }
+        pendingRecoveries[staleSessionId] = pending;
+
+        try {
+          const warmed = await warmUpRecoveredSession(staleSessionId, mcpPath, protocolVersion);
+          if (!warmed) {
+            clearPendingRecovery(staleSessionId, "recovery warm-up failed");
+            removeSession(staleSessionId, "recovery failed");
+            return false;
+          }
+
+          const recovered = sessions[staleSessionId];
+          if (!recovered) {
+            clearPendingRecovery(staleSessionId, "recovery missing session");
+            return false;
+          }
+
+          touch(staleSessionId);
+          console.log(`[MCP] Session recovered: ${staleSessionId}`);
+
+          const patchedReq = withSessionIdHeader(req, staleSessionId, protocolVersion);
+          await enqueueSessionOp(staleSessionId, async () => {
+            recovered.inFlightCount++;
+            try {
+              if (body && typeof body === "object" && "method" in body && body.method === "tools/list") {
+                await recovered.toolsReady;
+              }
+              await recovered.transport.handleRequest(patchedReq, res, body);
+            } finally {
+              recovered.inFlightCount = Math.max(0, recovered.inFlightCount - 1);
+              touch(staleSessionId);
+            }
+          });
+          return true;
+        } catch (err) {
+          clearPendingRecovery(staleSessionId, "recovery exception");
+          removeSession(staleSessionId, "recovery exception");
+          console.warn(`[MCP] Session recovery exception for ${staleSessionId}:`, err);
+          return false;
+        }
+      })();
+
+      activeRecoveries.set(staleSessionId, recoveryPromise);
+      try {
+        return await recoveryPromise;
+      } finally {
+        activeRecoveries.delete(staleSessionId);
       }
-
-      touch(staleSessionId);
-      console.log(`[MCP] Session recovered: ${staleSessionId}`);
-
-      const patchedReq = withSessionIdHeader(req, staleSessionId, protocolVersion);
-      await enqueueSessionOp(staleSessionId, async () => {
-        if(body&&typeof body==="object"&&"method"in body&&body.method==="tools/list")await recovered.toolsReady;
-        await recovered.transport.handleRequest(patchedReq, res, body);
-      });
-      return true;
     },
 
     startCleanup() {
@@ -471,27 +747,29 @@ export function createSessionManager(config: SessionManagerConfig): SessionManag
       cleanupTimer = setInterval(() => {
         const now = Date.now();
         for (const [sid, session] of Object.entries(sessions)) {
-          if (now - session.lastAccessedAt > SESSION_TTL_MS) {
-            void getPolicyGate().invalidateContext(session.policy,"expired",true).catch(error=>console.error("Session expiry audit failed",error));
-            void session.transport.close().catch(() => undefined);
+          if (session.inFlightCount > 0) continue;
+          if (now - session.lastAccessedAt > sessionTtlMs) {
             removeSession(sid, "TTL expired");
           }
         }
-        for (const sid of Object.keys(pendingRecoveries)) {
-          if (!sessions[sid]) clearPendingRecovery(sid);
+        for (const [sid, pending] of Object.entries(pendingRecoveries)) {
+          if (!sessions[sid] && now - pending.createdAt > sessionTtlMs) {
+            clearPendingRecovery(sid, "recovery TTL expired");
+          }
         }
-      }, SESSION_CLEANUP_INTERVAL_MS);
+      }, sessionCleanupIntervalMs);
       cleanupTimer.unref?.();
     },
 
     async close() {
+      isClosing = true;
+      this.stopCleanup();
+      for (const sid of Object.keys(pendingRecoveries)) {
+        clearPendingRecovery(sid, "gateway shutdown");
+      }
       for (const sid of Object.keys(sessions)) {
-        const session = sessions[sid];
         cancelDeleteGrace(sid);
-        if(!session.policy.revoked)await getPolicyGate().invalidateContext(session.policy,"gateway_shutdown",true).catch(error=>console.error("Session shutdown audit failed",error));
-        getUpstreamManager().unregisterMcpServer(session.server);
-        await session.server.close().catch(() => undefined);
-        delete sessions[sid];
+        removeSession(sid, "gateway shutdown");
       }
     },
     stopCleanup() {

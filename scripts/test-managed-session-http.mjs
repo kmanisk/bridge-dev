@@ -72,13 +72,22 @@ try{
  const deleted=await connect();await load(deleted.client);const deletedId=deleted.transport.sessionId;await deleted.transport.terminateSession();
  const stale=await rawCall('run_command',{command:'pwd'},deletedId);assert.ok(stale.status>=400||stale.body.result?.isError,JSON.stringify(stale));
  await new Promise(r=>setTimeout(r,150));const recovered=await rawCall('run_command',{command:'pwd'},deletedId);assert.match(JSON.stringify(recovered.body),/POLICYGATE_CONTEXT_REQUIRED/);
+ const badPrune=await fetch(`http://127.0.0.1:${adminPort}/api/sessions/prune`,{method:'POST',headers:{Authorization:'Bearer '+admin,'Content-Type':'application/json'},body:JSON.stringify({max_idle_ms:-1})});assert.equal(badPrune.status,400);
+ const pruneRes=await fetch(`http://127.0.0.1:${adminPort}/api/sessions/prune`,{method:'POST',headers:{Authorization:'Bearer '+admin,'Content-Type':'application/json'},body:JSON.stringify({max_idle_ms:0})});assert.equal(pruneRes.status,200);const pruneData=await pruneRes.json();assert.equal(pruneData.ok,true);assert.ok(typeof pruneData.pruned==='number');assert.ok(typeof pruneData.active_sessions==='number');
  for(const c of clients)await c.close();await stop();
- env.MCP_SESSION_TTL_MS='2000';await start();const expiring=await connect();await load(expiring.client);await new Promise(r=>setTimeout(r,2200));await denied(expiring.client,'pwd',/POLICYGATE_CONTEXT_REQUIRED/);await load(expiring.client);await allowed(expiring.client);
+ env.MCP_SESSION_TTL_MS='2000';env.MCP_MAX_SESSIONS='2';env.MCP_SESSION_EVICT_IDLE_MS='100';await start();
+ const c1=await connect();await load(c1.client);
+ const c2=await connect();await load(c2.client);
+ await new Promise(r=>setTimeout(r,150));
+ const c3=await connect();await load(c3.client);
+ await denied(c1.client,'pwd',/POLICYGATE_CONTEXT_REQUIRED/);
+ await allowed(c3.client);
+ const expiring=c3;await new Promise(r=>setTimeout(r,2200));await denied(expiring.client,'pwd',/POLICYGATE_CONTEXT_REQUIRED/);await load(expiring.client);await allowed(expiring.client);
  await fs.writeFile(env.POLICYGATE_MODE_FILE,JSON.stringify({mode:'strict'}));await denied(expiring.client,'pwd',/POLICYGATE_APPROVAL_REQUIRED/);await denied(expiring.client,'sudo id');
  await expiring.client.close();await stop();
  // Exercise YOLO routing over real HTTP with an explicitly unprivileged module
  // fixture. Host-root execution is verified separately after operator activation.
- await fs.rm(env.POLICYGATE_MODE_FILE,{force:true});env.MCP_SESSION_TTL_MS='60000';mockHost=true;
+ await fs.rm(env.POLICYGATE_MODE_FILE,{force:true});env.MCP_SESSION_TTL_MS='60000';delete env.MCP_MAX_SESSIONS;delete env.MCP_SESSION_EVICT_IDLE_MS;mockHost=true;
  const keys=generateKeyPairSync('ed25519',{privateKeyEncoding:{format:'pem',type:'pkcs8'},publicKeyEncoding:{format:'pem',type:'spki'}});
  env.POLICYGATE_APPROVAL_PUBLIC_KEY=path.join(root,'operator-public.pem');await fs.writeFile(env.POLICYGATE_APPROVAL_PUBLIC_KEY,keys.publicKey);
  env.POLICYGATE_YOLO_ACTIVATION_FILE=path.join(root,'active-yolo.json');
